@@ -1,8 +1,15 @@
 import os
+import re
 import requests
 import bs4
-from models import HolidayInfo 
-from datetime import datetime
+from models import HolidayInfo
+from datetime import datetime, date
+
+# 符合 "115/12/01"、"01/04" 等日期格式（可選民國年）
+DATE_PATTERN = re.compile(r'(?:(\d{2,3})/)?(\d{1,2})/(\d{1,2})')
+# 符合 "東部及跨線: "、"西部幹線：" 等區域前綴
+REGION_PATTERN = re.compile(r'^\s*([^\d:：]+?)\s*[:：]')
+
 
 def fetch_tra_holiday_info() -> list[HolidayInfo]:
     # 取得台鐵公告連假售票資訊
@@ -12,34 +19,48 @@ def fetch_tra_holiday_info() -> list[HolidayInfo]:
 
     # 取得表格區塊
     holidays = []
-    news = soup.find('div', class_ = "adm-article").find("table")
-    for index, item in enumerate(news.find_all("tr")):
-        tds = item.find_all("td") 
-        match index:
-            case 0 | 3:
-                # 跳過標題列、春節連假第二列
-                continue
-            case _:
-                holiday_name = tds[0].text
-                presale_date = convert_to_datetime(tds[1].text)
-                holidays.append(HolidayInfo("tra", holiday_name, tds[3].text, presale_date))
+    article = soup.find('div', class_="adm-article")
+    news = article.find("table") if isinstance(article, bs4.Tag) else None
+    if not isinstance(news, bs4.Tag):
+        raise RuntimeError("台鐵網頁結構已變更，找不到連假售票資訊表格")
+    year = None            # 目前推算的西元年（表格依售票日期排序，遇到月份變小即跨年）
+    last_month = None
+    prev_name = None       # 合併儲存格（rowspan）時沿用上一列的假期名稱與期間
+    prev_period = None
+
+    for item in news.find_all("tr"):
+        tds = [clean_text(td.get_text()) for td in item.find_all("td")]
+        if len(tds) >= 4:
+            holiday_name, presale_text, period = tds[0], tds[1], tds[3]
+            prev_name, prev_period = holiday_name, period
+        elif len(tds) >= 2 and prev_name is not None and prev_period is not None:
+            # 例如春節「西部幹線」列，名稱與假期欄位被上一列合併
+            holiday_name, presale_text, period = prev_name, tds[0], prev_period
+        else:
+            # 標題列（th）或無法辨識的列
+            continue
+
+        match = DATE_PATTERN.search(presale_text)
+        if not match:
+            continue
+        roc_year, month, day = match.group(1), int(match.group(2)), int(match.group(3))
+
+        if roc_year:
+            year = int(roc_year) + 1911
+        elif year is None:
+            year = datetime.today().year
+        elif last_month is not None and month < last_month:
+            year += 1
+        last_month = month
+
+        region = REGION_PATTERN.match(presale_text)
+        if region:
+            holiday_name = f"{holiday_name}({region.group(1)})"
+
+        holidays.append(HolidayInfo("tra", holiday_name, period, date(year, month, day)))
     return holidays
 
-def convert_to_datetime(presale_date_str):
-    # 範例資料 "12/03 (三) 零時"
-    presale_date_str = presale_date_str.strip() # 移除前後空白
-    presale_date_str = presale_date_str.split('(')[0] # 移除 ( 後面字樣
 
-    # 民國年轉換成西元年
-    parts = presale_date_str.split('/')
-    if len(parts) == 3:
-        year = int(parts[0])+1911 # 民國轉西元
-        month = int(parts[1])
-        day = int(parts[2])
-        return datetime(year, month, day).date()
-    if len(parts) == 2:
-        year = datetime.today().date().year # 取得今天的年份
-        month = int(parts[0])
-        day = int(parts[1])
-        return datetime(year, month, day).date()
-    return None
+def clean_text(text: str) -> str:
+    # 移除 &nbsp; 與多餘空白
+    return re.sub(r'\s+', ' ', text.replace('\xa0', ' ')).strip()
